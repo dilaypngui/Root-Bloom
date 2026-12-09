@@ -640,15 +640,78 @@ function makeTutorial(){
 }
 
 /* ---------------- level generation ---------------- */
+/* Difficulty curve.
+   - Levels 1-10: one water source only, gently growing boards.
+   - A new source count is introduced at fixed levels (2 at 11, 3 at 26, 4 at 46);
+     the first three levels with a new count are always easy.
+   - After that the source count varies from level to level (1..max unlocked),
+     never repeating the same count more than twice in a row, so there is no single pattern.
+   - Whenever the count rises compared with the previous level, that level eases off a bit.
+   mix: share of path tiles that start turned wrong, gap: chance a decoy cell is empty,
+   tee: chance a decoy is a three-way piece, minWrong: wrongly turned path tiles (min..min+3). */
+const INTRO={2:11,3:26,4:46};
+const srcMemo=[0];
+function sourceCount(n){
+  while(srcMemo.length<=n){
+    const k=srcMemo.length;
+    let s;
+    if(k<=10) s=1;
+    else{
+      const max=k>=INTRO[4]?4:k>=INTRO[3]?3:2;
+      if(k-INTRO[max]<3) s=max;                      // intro run of the newest count
+      else{
+        const w=max===2?[0,.35,.65]:max===3?[0,.18,.37,.45]:[0,.10,.25,.35,.30];
+        const r=rng(k*7919+3);
+        const p1=srcMemo[k-1],p2=srcMemo[k-2];
+        for(let tries=0;;tries++){
+          let x=r(),c=1; for(;c<w.length-1&&x>=w[c];c++)x-=w[c];
+          if(!(c===p1&&c===p2)||tries>20){s=c;break}
+        }
+      }
+    }
+    srcMemo.push(s);
+  }
+  return srcMemo[n];
+}
 function config(n){
-  if(n<=2) return {W:5,H:6,S:1};
-  if(n<=5) return {W:5,H:7,S:2};
-  if(n<=10) return {W:7,H:7,S:n<8?2:3};
-  if(n<=18) return {W:7,H:8,S:3};
-  return {W:7,H:9,S:4};
+  const S=sourceCount(n);
+  const size=n<=2?[5,5]:n<=6?[5,6]:n<=13?[5,7]:n<=21?[7,7]:n<=32?[7,8]:[7,9];
+  const W=size[0],H=size[1];
+  if(n<=4){
+    const mw=[0,2,2,3,3][n];
+    return {W,H,S,mix:.35+n*.03,gap:.45-n*.02,tee:0,minWrong:mw};
+  }
+  // First-time player zone (5-15): small boards, short paths close to the root,
+  // lots of empty soil (few pipes), only a couple of wrongly turned pieces.
+  if(n<=15){
+    const E={ 5:[5,6,2,.36], 6:[5,6,2,.66], 7:[5,6,3,.32], 8:[5,6,3,.42], 9:[5,7,3,.55],
+             10:[5,7,3,.50],11:[5,7,2,.60],12:[5,7,2,.60],13:[5,7,3,.55],14:[5,7,3,.50],15:[5,7,4,.50]}[n];
+    return {W:E[0],H:E[1],S,mix:.3,gap:E[3],tee:0,minWrong:E[2],maxWrong:E[2]+1,near:5+Math.floor((n-5)/3)};
+  }
+  // Bridge (16-20): step from the beginner boards up to the regular curve at 21.
+  if(n<=20){
+    //      W  H  minW gap  tee  path target
+    const E={16:[5,7,5,.45,.03,10],17:[5,7,6,.40,.05,11],18:[7,7,6,.38,.05,11],
+             19:[7,7,7,.32,.07,13],20:[7,7,8,.26,.08,14]}[n];
+    return {W:E[0],H:E[1],S,mix:.5,gap:E[3],tee:E[4],minWrong:E[2],maxWrong:E[2]+2,near:E[5]};
+  }
+  const base=Math.min(27,Math.round(4+(n-10)*.5));
+  const intro=INTRO[S]!=null?n-INTRO[S]:99;
+  if(intro>=0&&intro<3){                               // brand-new source count: easy
+    const mw=[[2,3,4],[2,3,4],[3,4,6],[5,6,8],[7,9,11]][S][intro];
+    return {W,H,S,mix:.4,gap:.4,tee:0,minWrong:mw};
+  }
+  const t=Math.min(1,(n-10)/40);
+  let minWrong=base;
+  if(S>sourceCount(n-1))minWrong=Math.round(base*.75); // count went up: small breather
+  // Few sources on a big board would be short and easy: put them far along the root
+  // network instead (long winding paths) and keep decoys dense.
+  const far=n>15&&S<=2;
+  if(far)return {W,H,S,mix:1,gap:Math.min(.08,.25-.22*t),tee:.12+.26*t,minWrong,far};
+  return {W,H,S,mix:.6+.4*t,gap:.25-.22*t,tee:.08+.24*t,minWrong};
 }
 function generate(n){
-  const {W,H,S}=config(n), r=rng(n*9973+17);
+  const {W,H,S,mix,gap,tee,minWrong,maxWrong,far,near}=config(n), r=rng(n*9973+17);
   const rc=W>>1, rr=Math.floor((H-1)/2);
   const idx=(x,y)=>y*W+x, inside=(x,y)=>x>=0&&y>=0&&x<W&&y<H;
   const blocked=(x,y)=>x===rc&&y<rr;
@@ -671,7 +734,29 @@ function generate(n){
   const corners=[[0,H-1],[W-1,H-1],[W-1,0],[0,0]];
   const cOrder=r()<.5?[0,1,2,3]:[1,0,3,2];
   const sources=[];
-  for(let k=0;k<S;k++){
+  const depth=i=>{let d=0;while(parent[i]>=0){i=parent[i];d++}return d};
+  // far mode: deepest leaves along the network, kept apart from each other
+  if(far)for(let k=0;k<S;k++){
+    let best=null,bd=-1;
+    for(const l of leaves){
+      if(sources.some(s=>Math.abs(s[0]-l[0])+Math.abs(s[1]-l[1])<4))continue;
+      const dd=depth(idx(l[0],l[1]))+r()*3;
+      if(dd>bd){bd=dd;best=l}
+    }
+    if(best)sources.push(best);
+  }
+  // near mode (beginner levels): leaves a few steps from the root, kept apart
+  if(near)for(let k=0;k<S;k++){
+    let best=null,bd=1e9;
+    for(const l of leaves){
+      if(sources.some(s=>Math.abs(s[0]-l[0])+Math.abs(s[1]-l[1])<3))continue;
+      const d=depth(idx(l[0],l[1])); if(d<4)continue;
+      const dd=Math.abs(d-near)+r()*.8;
+      if(dd<bd){bd=dd;best=l}
+    }
+    if(best)sources.push(best);
+  }
+  for(let k=sources.length;k<S;k++){
     const [cx,cy]=corners[cOrder[k]];
     let best=null,bd=1e9;
     for(const l of leaves){
@@ -694,15 +779,28 @@ function generate(n){
     if(x===rc&&y===rr){tiles.push({kind:'root',x,y,base:sol|U,rot:0,sol:sol|U});continue}
     if(sources.some(s=>s[0]===x&&s[1]===y)){tiles.push({kind:'src',x,y,base:sol,rot:0,sol,col});continue}
     if(onPath[i]){
-      tiles.push({kind:'pipe',x,y,base:sol,rot:Math.floor(r()*4),sol,col});
+      tiles.push({kind:'pipe',x,y,base:sol,rot:r()<mix?Math.floor(r()*4):0,sol,col});
     }else{
-      const pool=[5,5,3,3,3,7,3,5];
-      let b=r()<.07?0:pool[Math.floor(r()*pool.length)];
+      const pool=[5,5,3,3,3,3,5];
+      let b=r()<gap?0:r()<tee?7:pool[Math.floor(r()*pool.length)];
       if(b===0)tiles.push({kind:'empty',x,y,base:0,rot:0});
       else tiles.push({kind:'pipe',x,y,base:b,rot:Math.floor(r()*4),sol:null,col});
     }
   }
   const lv={n,W,H,rc,rr,tiles,sources};
+  // guarantee a steady number of wrongly turned path tiles for this level
+  const turnable=tiles.filter(t=>t.kind==='pipe'&&t.sol!=null&&t.sol!==15);
+  const isWrong=t=>rotm(t.base,t.rot)!==t.sol;
+  for(let need=minWrong-turnable.filter(isWrong).length;need>0;need--){
+    const ok=turnable.filter(t=>!isWrong(t)); if(!ok.length)break;
+    ok[Math.floor(r()*ok.length)].rot+=1;
+  }
+  // ...and not too many, so no level jumps ahead of the curve
+  for(let extra=turnable.filter(isWrong).length-(maxWrong??minWrong+3);extra>0;extra--){
+    const off=turnable.filter(isWrong);
+    const t=off[Math.floor(r()*off.length)];
+    for(let k=1;k<4;k++)if(rotm(t.base,t.rot+k)===t.sol){t.rot+=k;break}
+  }
   // make sure it doesn't start solved and most path tiles are off
   let guard=0;
   while(solved(lv)&&guard++<50){
